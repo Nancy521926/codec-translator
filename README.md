@@ -1,6 +1,6 @@
 # 常用编码转译工具 · Codec Translator
 
-An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, MD5/SHA hashes with a local weak-password lookup, text encoding detection and file-type-aware saving. Single-file Python + tkinter, standard library only, no network, no telemetry.
+An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, JWT header/payload decoding, MD5/SHA hashes with a local weak-password lookup, text encoding detection and file-type-aware saving. Single-file Python + tkinter, standard library only, no network, no telemetry.
 
 一个离线的 Windows 桌面小工具：粘贴文本或选择文件，做常见编码 / 解码，结果可直接回显、复制，或按智能扩展名保存成文件。
 
@@ -31,6 +31,7 @@ An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex
 |------|------|
 | 智能 | 智能识别（自动解码）：自动判断 Data URI / Unicode / URL / HTML / Hex / Base64；认出一整串无分隔的 32/40/64/128 位十六进制、且解出来不像文本或文件头时，判定为 MD5 / SHA-1 / SHA-256 / SHA-512 摘要，直接说明「不可解码」而不是吐一个 `.bin` |
 | Base64 | 编码（可带 Data URI 前缀）、解码（支持 URL-safe、去 PEM 头尾、补全 `=`） |
+| JWT | 按 `header.payload.signature` 拆段，解出头部与负载 JSON（自动补填充），标注 `exp` 是否过期；智能识别遇到 JWT 自动命中 |
 | URL | 编码、解码（支持 `%XX`、`%uXXXX` 和表单模式 `+` ↔ 空格） |
 | Hex | 编码、解码（支持空格、换行、逗号、`0x`、`\x`） |
 | Unicode | 转义为 `\uXXXX`（emoji 自动用代理对）、还原 `\uXXXX` / `\UXXXXXXXX` / `\xXX` |
