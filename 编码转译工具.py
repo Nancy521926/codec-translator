@@ -453,6 +453,39 @@ def op_b64_decode(src, opts):
     return bytes_result(data, 'Base64 解码结果')
 
 
+def _b64url(seg):
+    s = seg.replace('-', '+').replace('_', '/')
+    return base64.b64decode(s + '=' * (-len(s) % 4), validate=True)
+
+
+def op_jwt_dec(src, opts):
+    t = src.text.strip().strip('"\'')
+    t = re.sub(r'\s+', '', t)
+    parts = t.split('.')
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ToolError('不是 JWT：应为「header.payload.signature」三段点分结构')
+    try:
+        header = json.loads(_b64url(parts[0]).decode('utf-8'))
+    except Exception:
+        raise ToolError('JWT 头部不是有效的 Base64URL JSON')
+    try:
+        payload = json.loads(_b64url(parts[1]).decode('utf-8'))
+    except Exception:
+        raise ToolError('JWT 负载不是有效的 Base64URL JSON')
+    lines = [
+        'JWT 头部：', json.dumps(header, ensure_ascii=False, indent=2),
+        '', 'JWT 负载：', json.dumps(payload, ensure_ascii=False, indent=2),
+    ]
+    exp = payload.get('exp')
+    if isinstance(exp, (int, float)):
+        exp = int(exp)
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(exp))
+        state = '已过期' if exp < time.time() else '未过期'
+        lines += ['', 'exp = %s（本地时间；%s）' % (stamp, state)]
+    lines += ['', '签名段（原样保留，不参与解码）：' + parts[2]]
+    return Result(text='\n'.join(lines), ext='txt', kind='JWT 解码结果')
+
+
 def op_url_encode(src, opts):
     if opts.get('form_url'):
         text = quote_plus(src.text, safe='')
@@ -751,6 +784,11 @@ def op_smart(src, opts):
             pass
 
     b = compact.strip('"\'')
+    if re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', b):
+        try:
+            return op_jwt_dec(src, opts)
+        except ToolError:
+            pass
     b = b.replace('-', '+').replace('_', '/')
     if len(b) >= 8 and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', b):
         try:
@@ -765,7 +803,7 @@ def op_smart(src, opts):
 
 TEXT_OPS = {
     'url_enc', 'url_dec', 'uni_enc', 'uni_dec',
-    'html_enc', 'html_dec', 'json_enc', 'json_dec', 'smart',
+    'html_enc', 'html_dec', 'json_enc', 'json_dec', 'smart', 'jwt_dec',
 }
 
 
@@ -778,6 +816,8 @@ def run_op(op, src, opts):
         return op_b64_encode(src, opts)
     if op == 'b64_dec':
         return op_b64_decode(src, opts)
+    if op == 'jwt_dec':
+        return op_jwt_dec(src, opts)
     if op == 'url_enc':
         return op_url_encode(src, opts)
     if op == 'url_dec':
@@ -818,6 +858,8 @@ OP_ITEMS = [
      '文本按 UTF-8、文件按原始字节编码；可勾选生成 Data URI 前缀。'),
     ('b64_dec', 'Base64 解码',
      '支持标准 / URL-safe Base64、data:...;base64, 前缀、PEM 头尾和缺失填充。'),
+    ('jwt_dec', 'JWT 解码',
+     '解出 JWT 的头部与负载 JSON（Base64URL，自动补填充）；签名段原样保留，并标注 exp 是否过期。'),
     ('url_enc', 'URL 编码',
      '把文本编码成 %XX 形式；勾选表单模式时空格变成 +。'),
     ('url_dec', 'URL 解码',
