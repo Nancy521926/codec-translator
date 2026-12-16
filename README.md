@@ -1,8 +1,8 @@
 # 常用编码转译工具 · Codec Translator
 
-An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, JWT header/payload decoding, MD5/SHA hashes with a local weak-password lookup, AES-128/192/256 encrypt/decrypt with a user-supplied key, text encoding detection and file-type-aware saving. Single-file Python + tkinter, no network, no telemetry.
+An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, JWT header/payload decoding, MD5/SHA hashes with a local weak-password lookup, AES-128/192/256 encrypt/decrypt with a user-supplied key, index-table string deobfuscation, text encoding detection and file-type-aware saving. Single-file Python + tkinter, no network, no telemetry.
 
-一个离线的 Windows 桌面小工具：粘贴文本或选择文件，做常见编码 / 解码，也可以自填密钥做 AES 加解密；结果可直接回显、复制，或按智能扩展名保存成文件。
+一个离线的 Windows 桌面小工具：粘贴文本或选择文件，做常见编码 / 解码，也可以自填密钥做 AES 加解密、按索引表还原被插入干扰字符的混淆串；结果可直接回显、复制，或按智能扩展名保存成文件。
 
 - 获取：`git clone https://github.com/Nancy521926/codec-translator.git`，放在任意目录都能跑
 - 运行环境：Windows + Python 3（只依赖标准库，不需要安装任何第三方包；如果本机装了 pycryptodome 或 cryptography，AES 会自动用它们加速，没装就用内置的纯 Python 实现）
@@ -39,6 +39,7 @@ An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex
 | JSON | 字符串转义、反转义（自动去掉首尾引号） |
 | 哈希 | MD5、SHA-1、SHA-256、SHA-512（文本按 UTF-8，文件按原始字节）；**哈希反查**：粘一串摘要，用本地字典还原常见弱口令原文 |
 | AES 加解密 | 自己填密钥做 AES-128 / 192 / 256 加密或解密：模式 CBC / ECB / CFB / OFB / CTR；CBC / ECB 用 PKCS7 填充，CFB / OFB / CTR 不填充；加密输出 Base64 或 Hex；解密自动识别 Hex / Base64 / Data URI；支持文本和文件 |
+| 去索引混淆 | 粘混淆串 + 索引表（`[[24,"v"],[16,"6"]]` 或 `[24,16,12,0]`），按下标从原串删掉插入的干扰字符还原原串；索引表留空时可从整段 JS 调用里自动提取 |
 | 文本编码 | 识别文件是 UTF-8 / UTF-16 / GBK / GB18030 / Big5；也可把粘贴文本转成 GBK 字节保存 |
 
 ## AES 加解密怎么用
@@ -50,6 +51,15 @@ An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex
 - **模式**：默认 CBC。CBC / ECB 会自动做 PKCS7 填充与去填充；CFB / OFB / CTR 是流模式，不加也不去填充。
 - **输出**（仅加密）：Base64（默认）或 Hex。
 - **解密**：粘贴 Hex 或 Base64 密文都行，Data URI 前缀和 PEM 头尾会自动忽略；也可以切到「选择文件」直接解二进制密文。密钥 / IV / 模式不对时会提示去填充失败。
+
+## 去索引混淆怎么用
+
+有些前端会把字符串打散：在原文里插几个干扰字符，再把「插进去的下标 + 那个字符」作为索引表放在调用旁边，形如 `_0xabc("aGVs7bG8gd29ykbGQ=", [[13,"k"],[4,"7"]])`。选「去索引混淆还原（按索引删字符）」：
+
+- 输入区粘混淆串 `aGVs7bG8gd29ykbGQ=`
+- 工具栏「索引表」填 `[[13,"k"],[4,"7"]]`（也可以只写 `[13,4]`、`13,4`、`13 4` 这些纯下标形式），执行 → 得到 `aGVsbG8gd29ybGQ=`；再点「结果 → 输入」，用「智能识别 / Base64 解码」继续得到 `hello world`
+- 索引表留空时，可以把整段 JS 调用（含混淆串和 `[[下标,"字符"], ...]`）直接粘进输入区，会自动拆出混淆串和索引表
+- 索引表里的字符会和原串下标处逐个比对，对不上会报错提示（常见原因：拿错串、下标从 1 开始、索引表属于另一处调用）
 
 ## 结果与保存
 

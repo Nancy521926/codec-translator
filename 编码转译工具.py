@@ -4,7 +4,7 @@
 ================
 离线运行的 Windows 桌面小工具：
   · 输入：粘贴文本 / 选择文件
-  · 转译：Base64、URL、Hex、Unicode、HTML 实体、JSON 转义、哈希、AES 加解密、文本编码识别
+  · 转译：Base64、URL、Hex、Unicode、HTML 实体、JSON 转义、哈希、AES 加解密、索引去混淆、文本编码识别
   · 输出：文本直接回显；二进制自动识别类型，按对应扩展名智能保存
 
 只依赖 Python 3 标准库（tkinter）。不联网。
@@ -1303,9 +1303,90 @@ def op_aes_decrypt(src, opts):
     raise ToolError(err or '没有可解密的密文')
 
 
+# ---------------------------------------------------------------------------
+# 去索引混淆还原：混淆串 + 索引表 [[下标, 该位字符], ...] → 按下标删字符
+# ---------------------------------------------------------------------------
+
+_DEINDEX_PAIR_RE = r'[\[(]\s*(\d+)\s*,\s*(["\'])(.*?)\2\s*[\])]'
+
+
+def _deindex_parse_spec(spec):
+    """解析索引表 → [(下标, 期望字符或 None), ...]。
+    支持 [[24,"v"],[16,"6"]] / {24:"v"} / [24,16,12,0] / 24,16,12,0 / 24 16 12 0。"""
+    s = (spec or '').strip()
+    if not s:
+        raise ToolError('请先在工具栏「索引表」里填索引，例如 [[24,"v"],[16,"6"]] 或 [24,16,12,0]')
+    pairs = re.findall(_DEINDEX_PAIR_RE, s, re.S)
+    if pairs:
+        return [(int(idx), ch) for idx, _q, ch in pairs]
+    pairs = re.findall(r'(\d+)\s*:\s*(["\'])(.*?)\2', s, re.S)
+    if pairs:
+        return [(int(idx), ch) for idx, _q, ch in pairs]
+    nums = re.findall(r'\d+', s)
+    if not nums:
+        raise ToolError('索引表里没解析出下标：可以填 [[24,"v"],[16,"6"]]、[24,16,12,0] 或 24,16,12,0')
+    return [(int(x), None) for x in nums]
+
+
+def _deindex_extract_call(text):
+    """从整段 JS 调用（如 _0xabc("MNTA...", [[24,"v"],[16,"6"]])）里拆出（混淆串, 索引表）；
+    拆不出返回 (None, None)。"""
+    pairs = re.findall(_DEINDEX_PAIR_RE, text, re.S)
+    if not pairs:
+        return None, None
+    rest = re.sub(_DEINDEX_PAIR_RE, ' ', text, flags=re.S)
+    lits = []
+    for q in ('"', "'"):
+        for m in re.finditer(r'%s((?:\\.|[^%s\\])*)%s' % (q, q, q), rest):
+            lits.append(m.group(1))
+    if not lits:
+        return None, None
+    target = max(lits, key=len).strip()
+    spec = ','.join('[%d,%s]' % (int(i), json.dumps(ch)) for i, _q, ch in pairs)
+    return target, spec
+
+
+def op_deindex(src, opts):
+    text = (src.text or '').strip()
+    spec = (opts.get('deindex') or '').strip()
+    if len(text) >= 2 and text[0] in ('"', "'") and text[-1] == text[0]:
+        text = text[1:-1]
+    if not text:
+        raise ToolError('请先在输入区粘贴混淆串')
+    if not spec:
+        auto_text, auto_spec = _deindex_extract_call(text)
+        if auto_text:
+            text, spec = auto_text, auto_spec
+    if not spec:
+        raise ToolError('请先在工具栏「索引表」里填索引，例如 [[24,"v"],[16,"6"]] 或 [24,16,12,0]'
+                        '（把整段 JS 调用粘到输入区、索引表留空可自动提取）')
+    entries = _deindex_parse_spec(spec)
+    n = len(text)
+    drop = set()
+    for idx, ch in entries:
+        if idx < 0 or idx >= n:
+            raise ToolError('索引 %d 超出混淆串长度 %d' % (idx, n))
+        if ch is None:
+            drop.add(idx)
+            continue
+        if not ch:
+            raise ToolError('索引表里下标 %d 对应的字符是空的' % idx)
+        got = text[idx:idx + len(ch)]
+        if got != ch:
+            raise ToolError('索引表对不上：下标 %d 处原串是 %r，表里写的是 %r。'
+                            '确认混淆串和索引表来自同一处、下标是从 0 开始的。'
+                            % (idx, got, ch))
+        drop.update(range(idx, idx + len(ch)))
+    out = ''.join(c for i, c in enumerate(text) if i not in drop)
+    if not out:
+        raise ToolError('按下标删完字符后是空串，检查索引表是不是填反了')
+    return Result(text=out, ext='txt', kind='去索引混淆还原')
+
+
 TEXT_OPS = {
     'url_enc', 'url_dec', 'uni_enc', 'uni_dec',
     'html_enc', 'html_dec', 'json_enc', 'json_dec', 'smart', 'jwt_dec',
+    'deindex',
 }
 
 
@@ -1352,6 +1433,8 @@ def run_op(op, src, opts):
         return op_aes_encrypt(src, opts)
     if op == 'aes_dec':
         return op_aes_decrypt(src, opts)
+    if op == 'deindex':
+        return op_deindex(src, opts)
     if op == 'smart':
         return op_smart(src, opts)
     raise ToolError('未知操作：%s' % op)
@@ -1407,6 +1490,11 @@ OP_ITEMS = [
     ('aes_dec', 'AES 解密（自填密钥）',
      '在上方工具栏填同一把「AES 密钥」、IV 和模式，粘 Hex 或 Base64 密文（或选文件）→ 还原明文；'
      'ECB / CBC 按 PKCS7 去填充，CFB / OFB / CTR 不填充。'),
+    ('deindex', '去索引混淆还原（按索引删字符）',
+     '输入区粘混淆串，工具栏「索引表」填 [[24,"v"],[16,"6"]]（下标, 该位字符）或 [24,16,12,0]；'
+     '按下标从原串里删掉这些字符（字符对不上会报错帮你核对）。'
+     '索引表留空时，可把整段 JS 调用粘到输入区自动提取串和索引表。'
+     '还原后把结果放回输入区，再用「智能识别 / Base64 解码 / AES 解密」继续。'),
 ]
 
 
@@ -1497,6 +1585,7 @@ class App:
         self.aes_iv_var = tk.StringVar(value='')
         self.aes_mode_var = tk.StringVar(value='CBC')
         self.aes_out_var = tk.StringVar(value='Base64')
+        self.deindex_var = tk.StringVar(value='')
         self._build()
         self._bind()
         self.root.report_callback_exception = self._report_callback_exception
@@ -1596,6 +1685,19 @@ class App:
                                        font=FONT_SM, width=7)
         self.aes_out_cb.pack(side='left', padx=(px(6), 0))
         self.aes_out_cb.bind('<<ComboboxSelected>>', self._on_aes_mode_change)
+
+        self.deindex_bar = tk.Frame(inner, bg=CARD)
+        self.deindex_bar.grid(row=1, column=0, columnspan=8, sticky='w', pady=(px(8), 0))
+        tk.Label(self.deindex_bar, text='索引表', bg=CARD, fg=INK, font=FONT_SM).pack(
+            side='left')
+        self.deindex_entry = tk.Entry(self.deindex_bar, textvariable=self.deindex_var,
+                                      font=MONO_SM, width=56, bg='#fbfcff', fg=INK,
+                                      insertbackground=BRAND, relief='flat',
+                                      highlightthickness=1, highlightbackground=LINE,
+                                      highlightcolor=BRAND)
+        self.deindex_entry.pack(side='left', padx=(px(6), px(8)), ipady=px(2))
+        tk.Label(self.deindex_bar, text='例 [[24,"v"],[16,"6"]] 或 24,16,12,0；留空则从输入区整段 JS 自动提取',
+                 bg=CARD, fg=INK3, font=FONT_SM).pack(side='left')
 
         self.hint_label = tk.Label(inner, text='', bg=CARD, fg=INK2, font=FONT_SM,
                                    anchor='w', justify='left', wraplength=px(760))
@@ -1786,6 +1888,10 @@ class App:
             self.aes_bar.grid()
         else:
             self.aes_bar.grid_remove()
+        if op == 'deindex':
+            self.deindex_bar.grid()
+        else:
+            self.deindex_bar.grid_remove()
         self._on_aes_mode_change()
         for key, _label, hint in OP_ITEMS:
             if key == op:
@@ -1905,6 +2011,7 @@ class App:
             'aes_iv': self.aes_iv_var.get(),
             'aes_mode': self.aes_mode_var.get(),
             'aes_out': self.aes_out_var.get(),
+            'deindex': self.deindex_var.get(),
         }
         self.run_btn.configure(state='disabled')
         self.root.configure(cursor='watch')
@@ -2091,6 +2198,7 @@ class App:
             'gbk_enc': 'GBK编码结果',
             'aes_enc': 'AES加密结果',
             'aes_dec': 'AES解密结果',
+            'deindex': '去索引还原结果',
         }
         out_ext = res.ext if res.ext in ('json', 'xml', 'html') else 'txt'
         return names.get(op, '转译结果') + '.' + out_ext
