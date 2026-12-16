@@ -4,10 +4,11 @@
 ================
 离线运行的 Windows 桌面小工具：
   · 输入：粘贴文本 / 选择文件
-  · 转译：Base64、URL、Hex、Unicode、HTML 实体、JSON 转义、哈希、文本编码识别
+  · 转译：Base64、URL、Hex、Unicode、HTML 实体、JSON 转义、哈希、AES 加解密、文本编码识别
   · 输出：文本直接回显；二进制自动识别类型，按对应扩展名智能保存
 
 只依赖 Python 3 标准库（tkinter）。不联网。
+（装了 pycryptodome / cryptography 时 AES 会自动用它们加速，没装就用内置实现。）
 """
 
 import base64
@@ -18,6 +19,7 @@ import io
 import json
 import os
 import re
+import struct
 import sys
 import time
 import traceback
@@ -801,6 +803,506 @@ def op_smart(src, opts):
     raise ToolError('未能自动识别编码类型，请手动选择具体操作')
 
 
+# ---------------------------------------------------------------------------
+# AES 加解密（自填密钥）
+#   分组原语优先走 pycryptodome / cryptography，都没有就用下面的纯 Python
+#   T-table 实现，所以依旧只依赖标准库。
+# ---------------------------------------------------------------------------
+
+_AES_SBOX = bytes.fromhex(
+    '637c777bf26b6fc53001672bfed7ab76'
+    'ca82c97dfa5947f0add4a2af9ca472c0'
+    'b7fd9326363ff7cc34a5e5f171d83115'
+    '04c723c31896059a071280e2eb27b275'
+    '09832c1a1b6e5aa0523bd6b329e32f84'
+    '53d100ed20fcb15b6acbbe394a4c58cf'
+    'd0efaafb434d338545f9027f503c9fa8'
+    '51a3408f929d38f5bcb6da2110fff3d2'
+    'cd0c13ec5f974417c4a77e3d645d1973'
+    '60814fdc222a908846eeb814de5e0bdb'
+    'e0323a0a4906245cc2d3ac629195e479'
+    'e7c8376d8dd54ea96c56f4ea657aae08'
+    'ba78252e1ca6b4c6e8dd741f4bbd8b8a'
+    '703eb5664803f60e613557b986c11d9e'
+    'e1f8981169d98e949b1e87e9ce5528df'
+    '8ca1890dbfe6426841992d0fb054bb16')
+
+
+def _aes_xtime(x):
+    x <<= 1
+    if x & 0x100:
+        x ^= 0x11b
+    return x & 0xff
+
+
+def _aes_inv_sbox(sbox):
+    inv = bytearray(256)
+    for i, v in enumerate(sbox):
+        inv[v] = i
+    return bytes(inv)
+
+
+_AES_INV_SBOX = _aes_inv_sbox(_AES_SBOX)
+
+
+def _aes_ror32(v, n):
+    return ((v >> n) | (v << (32 - n))) & 0xffffffff
+
+
+def _aes_build_tables():
+    te0 = [0] * 256
+    td0 = [0] * 256
+    for i in range(256):
+        s = _AES_SBOX[i]
+        s2 = _aes_xtime(s)
+        s3 = s2 ^ s
+        te0[i] = (s2 << 24) | (s << 16) | (s << 8) | s3
+        u = _AES_INV_SBOX[i]
+        u2 = _aes_xtime(u)
+        u4 = _aes_xtime(u2)
+        u8 = _aes_xtime(u4)
+        u9 = u8 ^ u
+        u11 = u8 ^ u2 ^ u
+        u13 = u8 ^ u4 ^ u
+        u14 = u8 ^ u4 ^ u2
+        td0[i] = (u14 << 24) | (u9 << 16) | (u13 << 8) | u11
+    te1 = [_aes_ror32(v, 8) for v in te0]
+    te2 = [_aes_ror32(v, 16) for v in te0]
+    te3 = [_aes_ror32(v, 24) for v in te0]
+    td1 = [_aes_ror32(v, 8) for v in td0]
+    td2 = [_aes_ror32(v, 16) for v in td0]
+    td3 = [_aes_ror32(v, 24) for v in td0]
+    return te0, te1, te2, te3, td0, td1, td2, td3
+
+
+_TE0, _TE1, _TE2, _TE3, _TD0, _TD1, _TD2, _TD3 = _aes_build_tables()
+
+
+def _aes_gmul(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xff
+        if hi:
+            a ^= 0x1b
+        b >>= 1
+    return p
+
+
+def _aes_build_mix_tables():
+    # 纯乘法表（不打 S 盒）：只用来给轮密钥做 InvMixColumns
+    m0 = [0] * 256
+    for i in range(256):
+        m0[i] = ((_aes_gmul(i, 14) << 24) | (_aes_gmul(i, 9) << 16) |
+                 (_aes_gmul(i, 13) << 8) | _aes_gmul(i, 11))
+    m1 = [_aes_ror32(v, 8) for v in m0]
+    m2 = [_aes_ror32(v, 16) for v in m0]
+    m3 = [_aes_ror32(v, 24) for v in m0]
+    return m0, m1, m2, m3
+
+
+_MIX0, _MIX1, _MIX2, _MIX3 = _aes_build_mix_tables()
+
+
+def _aes_expand_key(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [0] * (4 * (nr + 1))
+    for i in range(nk):
+        w[i] = ((key[4 * i] << 24) | (key[4 * i + 1] << 16) |
+                (key[4 * i + 2] << 8) | key[4 * i + 3])
+    rcon = 1
+    sbox = _AES_SBOX
+    for i in range(nk, 4 * (nr + 1)):
+        t = w[i - 1]
+        if i % nk == 0:
+            t = ((sbox[(t >> 16) & 0xff] << 24) | (sbox[(t >> 8) & 0xff] << 16) |
+                 (sbox[t & 0xff] << 8) | sbox[t >> 24]) ^ (rcon << 24)
+            rcon = _aes_xtime(rcon)
+        elif nk > 6 and i % nk == 4:
+            t = ((sbox[t >> 24] << 24) | (sbox[(t >> 16) & 0xff] << 16) |
+                 (sbox[(t >> 8) & 0xff] << 8) | sbox[t & 0xff])
+        w[i] = w[i - nk] ^ t
+    return w, nr
+
+
+def _aes_decrypt_schedule(w, nr):
+    dw = [0] * (4 * (nr + 1))
+    for r in range(nr + 1):
+        src = 4 * (nr - r)
+        for j in range(4):
+            dw[4 * r + j] = w[src + j]
+    m0, m1, m2, m3 = _MIX0, _MIX1, _MIX2, _MIX3
+    for r in range(1, nr):
+        base = 4 * r
+        for j in range(4):
+            t = dw[base + j]
+            dw[base + j] = (m0[t >> 24] ^ m1[(t >> 16) & 0xff] ^
+                            m2[(t >> 8) & 0xff] ^ m3[t & 0xff])
+    return dw
+
+
+def _aes_encrypt_block(w, nr, block):
+    te0, te1, te2, te3 = _TE0, _TE1, _TE2, _TE3
+    s0, s1, s2, s3 = struct.unpack('>4I', block)
+    s0 ^= w[0]; s1 ^= w[1]; s2 ^= w[2]; s3 ^= w[3]
+    for r in range(1, nr):
+        b = 4 * r
+        t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xff] ^ te2[(s2 >> 8) & 0xff] ^ te3[s3 & 0xff] ^ w[b]
+        t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xff] ^ te2[(s3 >> 8) & 0xff] ^ te3[s0 & 0xff] ^ w[b + 1]
+        t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xff] ^ te2[(s0 >> 8) & 0xff] ^ te3[s1 & 0xff] ^ w[b + 2]
+        t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xff] ^ te2[(s1 >> 8) & 0xff] ^ te3[s2 & 0xff] ^ w[b + 3]
+        s0, s1, s2, s3 = t0, t1, t2, t3
+    b = 4 * nr
+    sb = _AES_SBOX
+    o0 = ((sb[s0 >> 24] << 24) | (sb[(s1 >> 16) & 0xff] << 16) | (sb[(s2 >> 8) & 0xff] << 8) | sb[s3 & 0xff]) ^ w[b]
+    o1 = ((sb[s1 >> 24] << 24) | (sb[(s2 >> 16) & 0xff] << 16) | (sb[(s3 >> 8) & 0xff] << 8) | sb[s0 & 0xff]) ^ w[b + 1]
+    o2 = ((sb[s2 >> 24] << 24) | (sb[(s3 >> 16) & 0xff] << 16) | (sb[(s0 >> 8) & 0xff] << 8) | sb[s1 & 0xff]) ^ w[b + 2]
+    o3 = ((sb[s3 >> 24] << 24) | (sb[(s0 >> 16) & 0xff] << 16) | (sb[(s1 >> 8) & 0xff] << 8) | sb[s2 & 0xff]) ^ w[b + 3]
+    return struct.pack('>4I', o0, o1, o2, o3)
+
+
+def _aes_decrypt_block(dw, nr, block):
+    td0, td1, td2, td3 = _TD0, _TD1, _TD2, _TD3
+    s0, s1, s2, s3 = struct.unpack('>4I', block)
+    s0 ^= dw[0]; s1 ^= dw[1]; s2 ^= dw[2]; s3 ^= dw[3]
+    for r in range(1, nr):
+        b = 4 * r
+        t0 = td0[s0 >> 24] ^ td1[(s3 >> 16) & 0xff] ^ td2[(s2 >> 8) & 0xff] ^ td3[s1 & 0xff] ^ dw[b]
+        t1 = td0[s1 >> 24] ^ td1[(s0 >> 16) & 0xff] ^ td2[(s3 >> 8) & 0xff] ^ td3[s2 & 0xff] ^ dw[b + 1]
+        t2 = td0[s2 >> 24] ^ td1[(s1 >> 16) & 0xff] ^ td2[(s0 >> 8) & 0xff] ^ td3[s3 & 0xff] ^ dw[b + 2]
+        t3 = td0[s3 >> 24] ^ td1[(s2 >> 16) & 0xff] ^ td2[(s1 >> 8) & 0xff] ^ td3[s0 & 0xff] ^ dw[b + 3]
+        s0, s1, s2, s3 = t0, t1, t2, t3
+    b = 4 * nr
+    isb = _AES_INV_SBOX
+    o0 = ((isb[s0 >> 24] << 24) | (isb[(s3 >> 16) & 0xff] << 16) | (isb[(s2 >> 8) & 0xff] << 8) | isb[s1 & 0xff]) ^ dw[b]
+    o1 = ((isb[s1 >> 24] << 24) | (isb[(s0 >> 16) & 0xff] << 16) | (isb[(s3 >> 8) & 0xff] << 8) | isb[s2 & 0xff]) ^ dw[b + 1]
+    o2 = ((isb[s2 >> 24] << 24) | (isb[(s1 >> 16) & 0xff] << 16) | (isb[(s0 >> 8) & 0xff] << 8) | isb[s3 & 0xff]) ^ dw[b + 2]
+    o3 = ((isb[s3 >> 24] << 24) | (isb[(s2 >> 16) & 0xff] << 16) | (isb[(s1 >> 8) & 0xff] << 8) | isb[s0 & 0xff]) ^ dw[b + 3]
+    return struct.pack('>4I', o0, o1, o2, o3)
+
+
+_AES_BACKEND = ''
+
+
+def _aes_backend():
+    """选 AES 分组后台：优先 pycryptodome / cryptography，都没有就用内置纯 Python 实现。"""
+    global _AES_BACKEND
+    if _AES_BACKEND:
+        return _AES_BACKEND
+    name = 'pure'
+    try:
+        from Crypto.Cipher import AES as _c  # noqa: F401
+        name = 'pycryptodome'
+    except Exception:
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher as _c  # noqa: F401
+            name = 'cryptography'
+        except Exception:
+            pass
+    _AES_BACKEND = name
+    return name
+
+
+class _AesCipher:
+    """单密钥 AES 的 ECB 单块加解密；三种后台同一套接口。"""
+
+    def __init__(self, key):
+        self.key = key
+        self._mode = _aes_backend()
+        self._impl = None
+
+    def _ensure(self):
+        if self._impl is not None:
+            return
+        if self._mode == 'pycryptodome':
+            from Crypto.Cipher import AES
+            self._impl = AES.new(self.key, AES.MODE_ECB)
+        elif self._mode == 'cryptography':
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            c = Cipher(algorithms.AES(self.key), modes.ECB())
+            self._impl = (c.encryptor(), c.decryptor())
+        else:
+            w, nr = _aes_expand_key(self.key)
+            self._impl = (w, nr, _aes_decrypt_schedule(w, nr))
+
+    def encrypt_block(self, block):
+        self._ensure()
+        if self._mode == 'pycryptodome':
+            return self._impl.encrypt(block)
+        if self._mode == 'cryptography':
+            return self._impl[0].update(block)
+        w, nr, _dw = self._impl
+        return _aes_encrypt_block(w, nr, block)
+
+    def decrypt_block(self, block):
+        self._ensure()
+        if self._mode == 'pycryptodome':
+            return self._impl.decrypt(block)
+        if self._mode == 'cryptography':
+            return self._impl[1].update(block)
+        _w, nr, dw = self._impl
+        return _aes_decrypt_block(dw, nr, block)
+
+
+def _aes_xor(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _aes_pkcs7_pad(data):
+    pad = 16 - (len(data) % 16)
+    return data + bytes([pad]) * pad
+
+
+def _aes_pkcs7_unpad(data):
+    if not data:
+        raise ToolError('解密结果为空')
+    p = data[-1]
+    if p < 1 or p > 16 or data[-p:] != bytes([p]) * p:
+        raise ToolError('PKCS7 去填充失败：密钥 / IV / 模式对不上，或密文不是 PKCS7 填充'
+                        '（不是 PKCS7 的可以改试 CFB / OFB / CTR，它们不填充）')
+    return data[:-p]
+
+
+def _aes_ecb_encrypt(cipher, data):
+    return b''.join(cipher.encrypt_block(data[i:i + 16])
+                    for i in range(0, len(data), 16))
+
+
+def _aes_ecb_decrypt(cipher, data):
+    return b''.join(cipher.decrypt_block(data[i:i + 16])
+                    for i in range(0, len(data), 16))
+
+
+def _aes_cbc_encrypt(cipher, data, iv):
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        prev = cipher.encrypt_block(_aes_xor(data[i:i + 16], prev))
+        out += prev
+    return bytes(out)
+
+
+def _aes_cbc_decrypt(cipher, data, iv):
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        out += _aes_xor(cipher.decrypt_block(blk), prev)
+        prev = blk
+    return bytes(out)
+
+
+def _aes_cfb_encrypt(cipher, data, iv):
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        c = _aes_xor(data[i:i + 16], cipher.encrypt_block(prev))
+        out += c
+        prev = c.ljust(16, b'\x00')
+    return bytes(out)
+
+
+def _aes_cfb_decrypt(cipher, data, iv):
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        out += _aes_xor(chunk, cipher.encrypt_block(prev))
+        prev = chunk.ljust(16, b'\x00')
+    return bytes(out)
+
+
+def _aes_ofb_crypt(cipher, data, iv):
+    out = bytearray()
+    state = iv
+    for i in range(0, len(data), 16):
+        state = cipher.encrypt_block(state)
+        out += _aes_xor(data[i:i + 16], state)
+    return bytes(out)
+
+
+def _aes_ctr_crypt(cipher, data, iv):
+    out = bytearray()
+    ctr = int.from_bytes(iv, 'big')
+    for i in range(0, len(data), 16):
+        ks = cipher.encrypt_block(ctr.to_bytes(16, 'big'))
+        ctr = (ctr + 1) & ((1 << 128) - 1)
+        out += _aes_xor(data[i:i + 16], ks)
+    return bytes(out)
+
+
+_AES_MODES = ('CBC', 'ECB', 'CFB', 'OFB', 'CTR')
+
+
+def _aes_parse_arg(text):
+    """把工具栏填的密钥 / IV 转成字节：默认按 UTF-8 文本，hex: 前缀按十六进制。"""
+    t = (text or '').strip()
+    if not t:
+        return None
+    m = re.match(r'^hex\s*:\s*(.*)$', t, re.I | re.S)
+    if m:
+        h = re.sub(r'[\s,;:|]+', '', m.group(1))
+        if not h or len(h) % 2 or re.search(r'[^0-9a-fA-F]', h):
+            raise ToolError('hex: 后面必须是偶数位十六进制（空格会自动去掉）')
+        return bytes.fromhex(h)
+    return t.encode('utf-8')
+
+
+def _aes_key_bytes(opts):
+    raw = _aes_parse_arg(opts.get('aes_key'))
+    if raw is None:
+        raise ToolError('请先在工具栏「AES 密钥」里填密钥'
+                        '（16 / 24 / 32 字节，对应 AES-128 / 192 / 256）')
+    if len(raw) not in (16, 24, 32):
+        raise ToolError('AES 密钥长度须为 16 / 24 / 32 字节（AES-128/192/256），'
+                        '当前 %d 字节；写成 16 个字符，或加 hex: 前缀写 32 / 48 / 64 位十六进制'
+                        % len(raw))
+    return raw
+
+
+def _aes_iv_bytes(opts, mode):
+    if mode == 'ECB':
+        return None
+    raw = _aes_parse_arg(opts.get('aes_iv'))
+    if raw is None:
+        return b'\x00' * 16
+    if len(raw) != 16:
+        raise ToolError('该模式的 IV 须为 16 字节，当前 %d 字节；留空按 16 字节全 0 处理'
+                        % len(raw))
+    return raw
+
+
+def _aes_mode(opts):
+    m = (opts.get('aes_mode') or 'CBC').strip().upper()
+    return m if m in _AES_MODES else 'CBC'
+
+
+def op_aes_encrypt(src, opts):
+    key = _aes_key_bytes(opts)
+    mode = _aes_mode(opts)
+    iv = _aes_iv_bytes(opts, mode)
+    data = src.raw if src.kind == 'file' else src.text.encode('utf-8')
+    if not data:
+        raise ToolError('没有可加密的内容')
+    cipher = _AesCipher(key)
+    if mode == 'ECB':
+        out = _aes_ecb_encrypt(cipher, _aes_pkcs7_pad(data))
+    elif mode == 'CBC':
+        out = _aes_cbc_encrypt(cipher, _aes_pkcs7_pad(data), iv)
+    elif mode == 'CFB':
+        out = _aes_cfb_encrypt(cipher, data, iv)
+    elif mode == 'OFB':
+        out = _aes_ofb_crypt(cipher, data, iv)
+    else:
+        out = _aes_ctr_crypt(cipher, data, iv)
+    if opts.get('aes_out') == 'Hex':
+        text = out.hex()
+        enc_label = 'Hex'
+    else:
+        text = base64.b64encode(out).decode('ascii')
+        enc_label = 'Base64'
+    return Result(text=text, ext='txt',
+                  kind='AES-%d-%s 密文（%s）' % (len(key) * 8, mode, enc_label))
+
+
+def _aes_ciphertext_candidates(src):
+    """把输入解成候选密文字节：文件取原始字节；文本 Hex / Base64 自动识别，都像就都试。"""
+    if src.kind == 'file':
+        if not src.raw:
+            raise ToolError('文件是空的')
+        return [(src.raw, '文件')]
+    t = src.text.strip()
+    if not t:
+        raise ToolError('请粘贴 Hex 或 Base64 密文')
+    m = re.match(r'^data:[^,]*;base64,(.*)$', t, re.S | re.I)
+    if m:
+        t = m.group(1).strip()
+    t = re.sub(r'-----BEGIN [^-]+-----|-----END [^-]+-----', '', t).strip()
+
+    out = []
+    seen = set()
+
+    def add(data, label):
+        if data and data not in seen:
+            seen.add(data)
+            out.append((data, label))
+
+    hx = re.sub(r'\\x', '', t)
+    hx = re.sub(r'0[xX]', '', hx)
+    hx = re.sub(r'[\s,;:|]+', '', hx)
+    if hx and len(hx) % 2 == 0 and re.fullmatch(r'[0-9a-fA-F]+', hx):
+        try:
+            add(bytes.fromhex(hx), 'Hex')
+        except ValueError:
+            pass
+
+    b = re.sub(r'\s+', '', t).strip('"\'')
+    b = b.replace('-', '+').replace('_', '/')
+    if b and len(b) % 4 != 1 and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', b):
+        try:
+            add(base64.b64decode(b + '=' * (-len(b) % 4), validate=True), 'Base64')
+        except (binascii.Error, ValueError):
+            pass
+
+    if not out:
+        raise ToolError('认不出密文格式：请粘贴 Hex 或 Base64 字符串，或切到「选择文件」')
+    return out
+
+
+def _aes_plain_result(plain, kind):
+    if not plain:
+        return Result(text='', ext='txt', kind=kind + ' · 明文为空')
+    t = try_decode_utf8(plain)
+    if t is not None:
+        return Result(text=t, ext=smart_text_ext(t), kind=kind + ' · UTF-8 文本')
+    try:
+        text, enc = detect_encoding(plain)
+    except ToolError:
+        ext, label = sniff_bytes(plain)
+        if label == '未知二进制':
+            label = '二进制明文'
+        return Result(data=plain, ext=ext, kind=kind + ' · ' + label,
+                      note=hex_preview(plain, 64))
+    return Result(text=text, ext=smart_text_ext(text), kind='%s · %s 文本' % (kind, enc))
+
+
+def op_aes_decrypt(src, opts):
+    key = _aes_key_bytes(opts)
+    mode = _aes_mode(opts)
+    iv = _aes_iv_bytes(opts, mode)
+    kind = 'AES-%d-%s 解密' % (len(key) * 8, mode)
+    err = ''
+    for data, src_label in _aes_ciphertext_candidates(src):
+        if mode in ('ECB', 'CBC'):
+            if not data or len(data) % 16:
+                err = ('%s 密文按 %d 字节读出来不是 16 的整数倍，%s 模式要求密文长度是 16 的倍数'
+                       % (src_label, len(data), mode))
+                continue
+            cipher = _AesCipher(key)
+            if mode == 'ECB':
+                plain = _aes_ecb_decrypt(cipher, data)
+            else:
+                plain = _aes_cbc_decrypt(cipher, data, iv)
+            try:
+                plain = _aes_pkcs7_unpad(plain)
+            except ToolError as e:
+                err = str(e)
+                continue
+        else:
+            cipher = _AesCipher(key)
+            if mode == 'CFB':
+                plain = _aes_cfb_decrypt(cipher, data, iv)
+            elif mode == 'OFB':
+                plain = _aes_ofb_crypt(cipher, data, iv)
+            else:
+                plain = _aes_ctr_crypt(cipher, data, iv)
+        return _aes_plain_result(plain, kind)
+    raise ToolError(err or '没有可解密的密文')
+
+
 TEXT_OPS = {
     'url_enc', 'url_dec', 'uni_enc', 'uni_dec',
     'html_enc', 'html_dec', 'json_enc', 'json_dec', 'smart', 'jwt_dec',
@@ -846,6 +1348,10 @@ def run_op(op, src, opts):
         return op_decode_text_file(src, opts)
     if op == 'gbk_enc':
         return op_encode_gbk(src, opts)
+    if op == 'aes_enc':
+        return op_aes_encrypt(src, opts)
+    if op == 'aes_dec':
+        return op_aes_decrypt(src, opts)
     if op == 'smart':
         return op_smart(src, opts)
     raise ToolError('未知操作：%s' % op)
@@ -894,6 +1400,13 @@ OP_ITEMS = [
      '识别文件的 UTF-8 / GBK / Big5 / UTF-16 编码，输出为 UTF-8 文本。'),
     ('gbk_enc', '文本 → GBK 字节',
      '把粘贴的文本编码成 GBK/GB18030 字节，适合生成旧系统可读文件。'),
+    ('aes_enc', 'AES 加密（自填密钥）',
+     '先在上方工具栏填「AES 密钥」：16 / 24 / 32 字节对应 AES-128 / 192 / 256，'
+     'hex: 前缀可写十六进制；「IV」留空按 16 字节全 0。默认 CBC + PKCS7，'
+     '输出 Base64（可改 Hex）；CFB / OFB / CTR 不填充。'),
+    ('aes_dec', 'AES 解密（自填密钥）',
+     '在上方工具栏填同一把「AES 密钥」、IV 和模式，粘 Hex 或 Base64 密文（或选文件）→ 还原明文；'
+     'ECB / CBC 按 PKCS7 去填充，CFB / OFB / CTR 不填充。'),
 ]
 
 
@@ -980,6 +1493,10 @@ class App:
         self.file_size = 0
         self.data_uri_var = tk.BooleanVar(value=False)
         self.form_url_var = tk.BooleanVar(value=False)
+        self.aes_key_var = tk.StringVar(value='')
+        self.aes_iv_var = tk.StringVar(value='')
+        self.aes_mode_var = tk.StringVar(value='CBC')
+        self.aes_out_var = tk.StringVar(value='Base64')
         self._build()
         self._bind()
         self.root.report_callback_exception = self._report_callback_exception
@@ -1050,9 +1567,39 @@ class App:
                                        variable=self.form_url_var)
         self.cb_form.grid(row=0, column=7, padx=(px(8), 0))
 
+        self.aes_bar = tk.Frame(inner, bg=CARD)
+        self.aes_bar.grid(row=1, column=0, columnspan=8, sticky='w', pady=(px(8), 0))
+        tk.Label(self.aes_bar, text='AES 密钥', bg=CARD, fg=INK, font=FONT_SM).pack(
+            side='left')
+        self.aes_key_entry = tk.Entry(self.aes_bar, textvariable=self.aes_key_var,
+                                      font=MONO_SM, width=30, bg='#fbfcff', fg=INK,
+                                      insertbackground=BRAND, relief='flat',
+                                      highlightthickness=1, highlightbackground=LINE,
+                                      highlightcolor=BRAND)
+        self.aes_key_entry.pack(side='left', padx=(px(6), px(14)), ipady=px(2))
+        tk.Label(self.aes_bar, text='IV', bg=CARD, fg=INK, font=FONT_SM).pack(side='left')
+        self.aes_iv_entry = tk.Entry(self.aes_bar, textvariable=self.aes_iv_var,
+                                     font=MONO_SM, width=18, bg='#fbfcff', fg=INK,
+                                     insertbackground=BRAND, relief='flat',
+                                     highlightthickness=1, highlightbackground=LINE,
+                                     highlightcolor=BRAND)
+        self.aes_iv_entry.pack(side='left', padx=(px(6), px(14)), ipady=px(2))
+        tk.Label(self.aes_bar, text='模式', bg=CARD, fg=INK, font=FONT_SM).pack(side='left')
+        self.aes_mode_cb = ttk.Combobox(self.aes_bar, values=list(_AES_MODES),
+                                        textvariable=self.aes_mode_var, state='readonly',
+                                        font=FONT_SM, width=6)
+        self.aes_mode_cb.pack(side='left', padx=(px(6), px(14)))
+        self.aes_mode_cb.bind('<<ComboboxSelected>>', self._on_aes_mode_change)
+        tk.Label(self.aes_bar, text='输出', bg=CARD, fg=INK, font=FONT_SM).pack(side='left')
+        self.aes_out_cb = ttk.Combobox(self.aes_bar, values=['Base64', 'Hex'],
+                                       textvariable=self.aes_out_var, state='readonly',
+                                       font=FONT_SM, width=7)
+        self.aes_out_cb.pack(side='left', padx=(px(6), 0))
+        self.aes_out_cb.bind('<<ComboboxSelected>>', self._on_aes_mode_change)
+
         self.hint_label = tk.Label(inner, text='', bg=CARD, fg=INK2, font=FONT_SM,
                                    anchor='w', justify='left', wraplength=px(760))
-        self.hint_label.grid(row=1, column=1, columnspan=7, sticky='w',
+        self.hint_label.grid(row=2, column=1, columnspan=7, sticky='w',
                              pady=(px(6), 0))
 
     def _build_panes(self, parent):
@@ -1235,10 +1782,22 @@ class App:
         op = self.current_op()
         self.cb_uri.configure(state='normal' if op == 'b64_enc' else 'disabled')
         self.cb_form.configure(state='normal' if op in ('url_enc', 'url_dec') else 'disabled')
+        if op in ('aes_enc', 'aes_dec'):
+            self.aes_bar.grid()
+        else:
+            self.aes_bar.grid_remove()
+        self._on_aes_mode_change()
         for key, _label, hint in OP_ITEMS:
             if key == op:
                 self.hint_label.configure(text=hint)
                 break
+
+    def _on_aes_mode_change(self, event=None):
+        op = self.current_op()
+        mode = (self.aes_mode_var.get() or 'CBC').strip().upper()
+        self.aes_iv_entry.configure(
+            state='disabled' if (op in ('aes_enc', 'aes_dec') and mode == 'ECB') else 'normal')
+        self.aes_out_cb.configure(state='disabled' if op == 'aes_dec' else 'readonly')
 
     # --------------------------------------------------------------- 输入
     def choose_file(self):
@@ -1342,6 +1901,10 @@ class App:
         opts = {
             'data_uri': self.data_uri_var.get(),
             'form_url': self.form_url_var.get(),
+            'aes_key': self.aes_key_var.get(),
+            'aes_iv': self.aes_iv_var.get(),
+            'aes_mode': self.aes_mode_var.get(),
+            'aes_out': self.aes_out_var.get(),
         }
         self.run_btn.configure(state='disabled')
         self.root.configure(cursor='watch')
@@ -1526,6 +2089,8 @@ class App:
             'smart': '智能解码结果',
             'gbk_dec': '文本编码转换结果',
             'gbk_enc': 'GBK编码结果',
+            'aes_enc': 'AES加密结果',
+            'aes_dec': 'AES解密结果',
         }
         out_ext = res.ext if res.ext in ('json', 'xml', 'html') else 'txt'
         return names.get(op, '转译结果') + '.' + out_ext

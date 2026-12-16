@@ -1,11 +1,11 @@
 # 常用编码转译工具 · Codec Translator
 
-An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, JWT header/payload decoding, MD5/SHA hashes with a local weak-password lookup, text encoding detection and file-type-aware saving. Single-file Python + tkinter, standard library only, no network, no telemetry.
+An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex, Unicode, HTML entities, JSON escapes, JWT header/payload decoding, MD5/SHA hashes with a local weak-password lookup, AES-128/192/256 encrypt/decrypt with a user-supplied key, text encoding detection and file-type-aware saving. Single-file Python + tkinter, no network, no telemetry.
 
-一个离线的 Windows 桌面小工具：粘贴文本或选择文件，做常见编码 / 解码，结果可直接回显、复制，或按智能扩展名保存成文件。
+一个离线的 Windows 桌面小工具：粘贴文本或选择文件，做常见编码 / 解码，也可以自填密钥做 AES 加解密；结果可直接回显、复制，或按智能扩展名保存成文件。
 
 - 获取：`git clone https://github.com/Nancy521926/codec-translator.git`，放在任意目录都能跑
-- 运行环境：Windows + Python 3（只用 Python 标准库，不需要安装任何第三方包）
+- 运行环境：Windows + Python 3（只依赖标准库，不需要安装任何第三方包；如果本机装了 pycryptodome 或 cryptography，AES 会自动用它们加速，没装就用内置的纯 Python 实现）
 - 不联网，不上传任何内容
 
 ## 怎么启动
@@ -38,7 +38,18 @@ An offline Windows desktop tool for everyday encoding/decoding: Base64, URL, Hex
 | HTML | 实体编码、实体解码（含 `&#...;` 数字实体） |
 | JSON | 字符串转义、反转义（自动去掉首尾引号） |
 | 哈希 | MD5、SHA-1、SHA-256、SHA-512（文本按 UTF-8，文件按原始字节）；**哈希反查**：粘一串摘要，用本地字典还原常见弱口令原文 |
+| AES 加解密 | 自己填密钥做 AES-128 / 192 / 256 加密或解密：模式 CBC / ECB / CFB / OFB / CTR；CBC / ECB 用 PKCS7 填充，CFB / OFB / CTR 不填充；加密输出 Base64 或 Hex；解密自动识别 Hex / Base64 / Data URI；支持文本和文件 |
 | 文本编码 | 识别文件是 UTF-8 / UTF-16 / GBK / GB18030 / Big5；也可把粘贴文本转成 GBK 字节保存 |
+
+## AES 加解密怎么用
+
+选「AES 加密（自填密钥）」或「AES 解密（自填密钥）」时，工具栏会多出一行：**AES 密钥**、**IV**、**模式**、**输出**。
+
+- **密钥**：16 / 24 / 32 字节分别对应 AES-128 / AES-192 / AES-256；直接写文本（按 UTF-8 算字节）或写 `hex:` 前缀后面跟十六进制（例如 `hex:00112233445566778899aabbccddeeff`）。
+- **IV**：16 字节，写法和密钥一样；留空按 16 字节全 0 处理；ECB 模式不用 IV（输入框会自动禁用）。
+- **模式**：默认 CBC。CBC / ECB 会自动做 PKCS7 填充与去填充；CFB / OFB / CTR 是流模式，不加也不去填充。
+- **输出**（仅加密）：Base64（默认）或 Hex。
+- **解密**：粘贴 Hex 或 Base64 密文都行，Data URI 前缀和 PEM 头尾会自动忽略；也可以切到「选择文件」直接解二进制密文。密钥 / IV / 模式不对时会提示去填充失败。
 
 ## 结果与保存
 
